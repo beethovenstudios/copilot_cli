@@ -1,0 +1,7 @@
+{"sessionId":"SESSION-1","timestamp":1763460000000,"cwd":"<session>/project","toolName":"view","toolArgs":"{\"path\":\"notes.txt\",\"view_range\":[3,9]}"}
+{"sessionId":"SESSION-1","timestamp":1763460000100,"cwd":"<session>/project","toolName":"bash","toolArgs":"{\"command\":\"git status\",\"description\":\"Show the working tree\",\"mode\":\"sync\"}"}
+{"sessionId":"SESSION-1","timestamp":1763460000200,"cwd":"<session>/project","toolName":"create","toolArgs":{"path":"new.txt","file_text":"hello\n"}}
+{"sessionId":"SESSION-1","timestamp":1763460000300,"cwd":"<session>/project","toolName":"edit","toolArgs":"{\"path\":\"notes.txt\",\"old_str\":\"one\",\"new_str\":\"two\"}"}
+{"sessionId":"SESSION-1","timestamp":1763460000400,"cwd":"<session>/project","toolName":"bvn-read_file","toolArgs":"{\"path\":\"notes.txt\"}"}
+{"sessionId":"SESSION-1","timestamp":1763460000500,"cwd":"<session>/project","toolName":"bash","toolArgs":"{\"command\":\"npm run dev\",\"mode\":\"async\",\"detach\":true}"}
+{"sessionId":"SESSION-1","timestamp":1763460000600,"cwd":"<session>/project","toolName":"view","toolArgs":"{\"path\":\"notes.txt\"}","agentId":"AGENT-1","agentType":"explore","parentAgentId":"main"}
