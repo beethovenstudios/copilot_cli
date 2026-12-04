@@ -10,7 +10,7 @@
                                "%APPDATA%\\npm\\node_modules\\@github\\copilot\\node_modules\\@github\\copilot-win32-x64",
                                "%APPDATA%\\npm\\node_modules\\@github\\copilot\\node_modules\\@github\\copilot-win32-arm64"],
                    "posix": ["~/.local/bin", "/usr/local/bin"] },
-  "notice": "Beethoven runs this CLI with a Copilot home folder of its own, so your own Copilot settings, MCP servers, hooks, agents, skills and sessions are not used. Your login is: the run's config.json is a link to the one in your Copilot home (~/.copilot, or the folder COPILOT_HOME names), so a run signs in as you, and whatever the CLI writes there (a folder it trusts, a refreshed login) reaches your own file.",
+  "notice": true,
   "login_args": ["login"],
   "status_args": [],
   "list_models_args": [],

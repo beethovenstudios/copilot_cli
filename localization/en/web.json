@@ -7,6 +7,8 @@
         "web_copilot_cli__models_on": "Models GitHub Copilot answers",
         "web_copilot_cli__models_on_help": "A route is made only for a ticked model. The GitHub Copilot models are ticked at first. A model that first appears later starts unticked. Your own routes are kept whatever is ticked.",
         "web_copilot_cli__allow_pay_as_you_go": "Allow pay as you go",
-        "web_copilot_cli__allow_pay_as_you_go_help": "Use a model whose plan has lapsed, billed per use. Off: a model whose plan lapsed is not offered. Takes effect from the next load."
+        "web_copilot_cli__allow_pay_as_you_go_help": "Use a model whose plan has lapsed, billed per use. Off: a model whose plan lapsed is not offered. Takes effect from the next load.",
+        "web_copilot_cli__display_name": "GitHub Copilot",
+        "web_copilot_cli__notice": "Beethoven runs this CLI with a Copilot home folder of its own, so your own Copilot settings, MCP servers, hooks, agents, skills and sessions are not used. Your login is: the run's config.json is a link to the one in your Copilot home (~/.copilot, or the folder COPILOT_HOME names), so a run signs in as you, and whatever the CLI writes there (a folder it trusts, a refreshed login) reaches your own file."
     }
 }

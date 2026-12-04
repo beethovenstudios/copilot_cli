@@ -13,12 +13,17 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 import { manifest } from "./cli_server.mjs";
 import { eventsNamed, fixtureLines, pluginFacts, pluginText, proveServer, runVendor, turn, withPlugin } from "./rig.mjs";
 import { pluginDir } from "./cli_server.mjs";
+
+const NOTICE_KEY = "web_copilot_cli__notice";
+const NAME_KEY = "web_copilot_cli__display_name";
+/** Every language folder of the plugin's packs, each with what its web.json holds under the key (undefined: the key is missing). */
+const packWords = (key) => readdirSync(join(pluginDir, "localization")).map((lang) => [lang, JSON.parse(readFileSync(join(pluginDir, "localization", lang, "web.json"), "utf8")).web?.[key]]);
 
 /** The words a case on the facts' unproven modes says when it finds a mode proven: the facts must be unproven until a logged-in run is recorded. */
 const UNRECORDED = "not yet recorded";
@@ -84,8 +89,11 @@ test("CopilotCli.ItsAccountOffersLoginAndInstallAndNoRefresh", () =>
     assert.equal(status.login, true, "the account offers no login");
     assert.equal(status.install, true, "the account offers no install");
     assert.equal(status.refresh, false, "the account offers a refresh, which the CLI has no model-list command for");
-    assert.equal(status.display_name, "GitHub Copilot");
-    assert.equal(status.notice, pluginFacts().notice);
+    assert.equal(status.display_name, NAME_KEY);
+    assert.equal(status.notice[0].key, NOTICE_KEY);
+    assert.equal(pluginFacts().notice, true);
+    assert.equal(packWords(NAME_KEY).find(([lang]) => lang === "en")[1], "GitHub Copilot");
+    for (const [lang, text] of packWords(NOTICE_KEY)) assert.ok(typeof text === "string" && text.includes("COPILOT_HOME"), `${lang} pack holds no notice`);
     assert.deepEqual(pluginFacts().login_args, ["login"]);
   }));
 
