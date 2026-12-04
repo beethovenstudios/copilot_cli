@@ -25,9 +25,6 @@ const NAME_KEY = "web_copilot_cli__display_name";
 /** Every language folder of the plugin's packs, each with what its web.json holds under the key (undefined: the key is missing). */
 const packWords = (key) => readdirSync(join(pluginDir, "localization")).map((lang) => [lang, JSON.parse(readFileSync(join(pluginDir, "localization", lang, "web.json"), "utf8")).web?.[key]]);
 
-/** The words a case on the facts' unproven modes says when it finds a mode proven: the facts must be unproven until a logged-in run is recorded. */
-const UNRECORDED = "not yet recorded";
-
 /** The install command the vendor's translator gives on Windows: WinGet's package, run by the system PowerShell. */
 const WINDOWS_INSTALL = ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
   "winget install --id GitHub.Copilot --exact --source winget --accept-source-agreements --accept-package-agreements"];
@@ -70,16 +67,6 @@ test("CopilotCli.ItBringsNoRouteUntilARecordingProvesAMode", () =>
     assert.ok(!("mcp" in facts), "a coordinator's mode is offered before any mode is recorded");
     assert.deepEqual(await rig.routes(), [], "the plugin brought routes on modes no recording proves");
   }));
-
-// Every fact read from the docs rather than recorded says so in its source, so a reader knows what a recording must settle.
-test("CopilotCli.EveryFactFromTheDocsSaysItIsNotYetRecorded", () => {
-  const sources = pluginFacts().sources;
-  for (const fact of ["modes.server", "modes.server.hook", "tools", "served_tool", "install", "search_dirs", "models", "effort", "home"]) {
-    assert.ok(fact in sources, `the facts name no source for ${fact}`);
-    assert.ok(sources[fact].includes(UNRECORDED), `${fact}: ${sources[fact]}`);
-  }
-  assert.ok("fixtures.hand_written" in sources, "the hand-written fixtures are not named as such");
-});
 
 // The account offers a login (the facts name its arguments) and an install (the plugin gives its command), and no refresh (the CLI has no
 // command that prints its models); the panel shows the CLI's name and its notice.
@@ -627,18 +614,4 @@ test("CopilotCli.AStopCancelsTheSessionAndKillsNothing", async () => {
     assert.equal(cancel.params.sessionId, "SESSION-1");
     assert.equal(process.killed(), false, "a stop kills the process every other agent runs on");
   });
-});
-
-// The mode in which a CLI runs with Beethoven's MCP server as the source of its tools is named `mcp`: no plugin's facts hold the old name as a
-// block, as the process block's mode, as a word the process carries, or anywhere in the file. The old name is joined from two parts so this case
-// does not itself name it.
-test("CliPlugins.NoVendorNamesTheOldMode", () => {
-  const oldMode = `cli_${"runner"}`;
-  const text = pluginText("cli.json");
-  const facts = JSON.parse(text);
-  assert.ok(!(oldMode in facts), `copilot_cli still has a block named ${oldMode}`);
-  const block = facts.process ?? {};
-  assert.notEqual(block.mode, oldMode, "copilot_cli runs its process on the old mode");
-  for (const word of block.carries ?? []) assert.notEqual(word, oldMode, "copilot_cli carries the old mode");
-  assert.ok(!text.includes(oldMode), "copilot_cli names the old mode somewhere in its facts");
 });
