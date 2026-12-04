@@ -3,21 +3,21 @@
 // requests, its hook and the hook's answers, and its stop.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Two halves. The plugin on the library: each case loads the plugin and the library into the engine's run mode (tests/rig.mjs); the plugin
-// starts and provides every slot, its account offers a login and the vendor's own install command for the platform the host is told it runs on,
-// an install runs exactly the command the user was shown through the installer exit. The translator on its own: lib/vendor.js is run as a module
-// of the plugin's world, and each case reads what its exports answer (the install commands, the start, a session moved to its model and effort, a
-// turn folded from tests/fixtures/server_from_docs.ndjson, the hook inputs of hooks_from_docs.ndjson read as the calls Beethoven decides, the
-// decisions worded as the hook's answers, and a stop). Both fixtures were written by hand from the Agent Client Protocol, the CLI's ACP server
-// reference and its hooks reference (cli.json's sources, fixtures.hand_written): they stand until a logged-in run is recorded.
+// Each case loads the plugin and the library into the engine's run mode (tests/rig.mjs): the plugin starts and provides every slot, its account
+// offers a login and the vendor's own install command for the platform the host is told it runs on, an install runs exactly the command the user
+// was shown through the installer exit. A call is posted through the host to a made-up process of the CLI, which the case answers line by line
+// (the Agent Client Protocol), and the case reads what the host sees: the start's arguments and files, the session's requests, the call's reply,
+// usage and error, the permission requests put to the serve handler and their answers, and each hook input as the call it is served as. The
+// fixtures were written by hand from the protocol, the CLI's ACP server reference and its hooks reference (cli.json's sources,
+// fixtures.hand_written): they stand until a logged-in run is recorded.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 import { manifest } from "./cli_server.mjs";
-import { eventsNamed, fixtureLines, pluginFacts, pluginText, proveServer, runVendor, turn, withPlugin } from "./rig.mjs";
+import { MODEL_LIST, MODEL_OPTION, answerRequest, answerTo, awaitWritten, failRequest, docsReplay, fixtureLines, message, nameNthSession, nameSession, pluginFacts, pluginText, promptTextOf, proveServer, runVendor, sayLine, turn, withMethod, withPlugin } from "./rig.mjs";
 import { pluginDir } from "./cli_server.mjs";
 
 const NOTICE_KEY = "web_copilot_cli__notice";
@@ -95,6 +95,26 @@ test("CopilotCli.ItsAccountOffersLoginAndInstallAndNoRefresh", () =>
     assert.equal(packWords(NAME_KEY).find(([lang]) => lang === "en")[1], "GitHub Copilot");
     for (const [lang, text] of packWords(NOTICE_KEY)) assert.ok(typeof text === "string" && text.includes("COPILOT_HOME"), `${lang} pack holds no notice`);
     assert.deepEqual(pluginFacts().login_args, ["login"]);
+
+    // The version line and the update command of this vendor: what its facts say and what its manifest grants. The vendor names no update
+    // command and no check of its own (none is on record), so the account offers no update anywhere, and the automatic update is on exactly
+    // where a recording allows it: never.
+    const facts = pluginFacts();
+    assert.equal(status.update, false, "the account offers an update the vendor has no command for");
+    assert.deepEqual(facts.version_args, ["--version"]);
+    assert.equal(facts.recorded_version, "1.0.114");
+    assert.equal(status.recorded_version, "1.0.114");
+    for (const name of ["version_args", "recorded_version"]) {
+      assert.equal(typeof facts.sources?.[name], "string", `no source for ${name}`);
+      assert.notEqual(facts.sources[name], "", `no source for ${name}`);
+    }
+    const read = await runVendor(rig.engine, `globalThis.bvnCase = JSON.stringify(v.cliVersion({ stdout: ${JSON.stringify("GitHub Copilot CLI 1.0.114\n")} }));`);
+    assert.equal(read.version, "1.0.114", "the recorded version line does not read to its version");
+    assert.ok(!("update_args" in facts), "copilot_cli names an update command it has not recorded");
+    assert.ok(!("update_check_args" in facts), "copilot_cli names a check of its own");
+    assert.equal(facts.update_auto === true, existsSync(join(pluginDir, "tests", "fixtures", "update_current.txt")));
+    assert.ok("dialog" in manifest().capabilities, "not granted the dialog capability");
+    assert.ok("installer" in manifest().capabilities, "not granted the installer");
   }));
 
 // The install question the panel shows is the vendor's own installer for the platform the host runs on, word for word.
@@ -106,21 +126,6 @@ for (const [host, expected] of [["windows", WINDOWS_INSTALL], ["linux", POSIX_IN
       assert.deepEqual(argv, expected);
     }));
 }
-
-// On Windows the install is the WinGet package GitHub.Copilot (the native build), run by the system PowerShell by its full path with the profile
-// skipped and the execution policy bypassed, as claude_code_cli runs its installer; npm is never it.
-test("CopilotCli.ItsInstallCommandIsWinGetOnWindows", () =>
-  withPlugin({}, async (rig) => {
-    const said = await runVendor(rig.engine, "globalThis.bvnCase = JSON.stringify(v.installArgv({ platform: \"windows\" }));");
-    assert.deepEqual(said.argv, WINDOWS_INSTALL);
-  }));
-
-// On any other platform it is the vendor's install script piped into bash, which puts the program in ~/.local/bin.
-test("CopilotCli.ItsInstallCommandIsTheInstallScriptOnPosix", () =>
-  withPlugin({}, async (rig) => {
-    const said = await runVendor(rig.engine, "globalThis.bvnCase = JSON.stringify(v.installArgv({ platform: \"posix\" }));");
-    assert.deepEqual(said.argv, POSIX_INSTALL);
-  }));
 
 // The user's yes runs exactly the command the question showed, through the installer, and the install ends installed when the installer exits 0.
 // The plugin has no install step of its own: nothing else runs.
@@ -183,484 +188,446 @@ test("CopilotCli.OnceInstalledTheProgramIsFoundAndItsRoutesCome", async () => {
   });
 });
 
-// ---- the translator ---------------------------------------------------------------------------------------------------------------------
+// ---- the plugin driven through a call posted to the host -----------------------------------------------------------------------------------
 
 /** The arguments the forbidden list names, one a line, comments left out. */
 const forbiddenArgs = () => new Set(readFileSync(join(pluginDir, "tests", "fixtures", "forbidden_args.txt"), "utf8").split(/\r?\n/).filter((line) => line !== "" && !line.startsWith("#")));
+
+/** A call of one agent posted through the host on the proven server mode; answers the post, its process and the agent's token. */
+async function calledAs(rig, extra = {}) {
+  const { token } = await rig.engine.agent("copilot-agent");
+  const call = rig.post("Read notes.txt.", { ...extra, agentToken: token });
+  return { call, process: await rig.server(0), token };
+}
+
+/** Ends the open call: the CLI's prompt is answered with the end of the turn, and the call's answer is returned. */
+async function endTurn(rig, process, call, nth = 1) {
+  await awaitWritten(rig, process, "session/prompt", nth);
+  const prompt = withMethod(process.lines(), "session/prompt")[nth - 1];
+  // The CLI says its reply, then answers the prompt: a turn that ends with no words is the CLI's failure, not a reply.
+  sayLine(process, { method: "session/update", params: { sessionId: prompt.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done." } } } });
+  answerRequest(process, prompt, { stopReason: "end_turn" });
+  return (await call).body;
+}
+
+/** The text a file the plugin wrote to its folders holds, at a path ending @p suffix; undefined when it wrote none. */
+async function writtenFile(rig, suffix) {
+  const writes = (await rig.engine.folderLog()).writes.filter((path) => path.endsWith(suffix));
+  return writes.length === 0 ? undefined : (await rig.engine.folderRead(writes[writes.length - 1])).text;
+}
 
 // The start runs the ACP server with the flags its help names, every one a literal of the facts and none on the forbidden list; the CLI gets a home
 // folder of the session's own (its settings, the user's config.json linked for the login, and a hooks file whose one hook before every tool
 // starts the relay's words with no shell); the handshake declares no file system and no terminal.
 test("CopilotCli.TheStartRunsTheAcpServerOnAHomeOfItsOwn", () =>
-  withPlugin({}, async (rig) => {
-    const plan = await runVendor(rig.engine, "globalThis.bvnCase = JSON.stringify(start(\"server\"));");
-    assert.deepEqual(plan.args, ["--acp", "--no-auto-update", "--disable-builtin-mcps", "--no-custom-instructions", "--no-ask-user",
+  withPlugin({ edit: proveServer }, async (rig) => {
+    rig.engine.logStart();
+    const { process } = await calledAs(rig);
+    const child = process.child;
+    assert.deepEqual(child.argv, ["--acp", "--no-auto-update", "--disable-builtin-mcps", "--no-custom-instructions", "--no-ask-user",
       "--disable-client-telemetry", "--disallow-temp-dir"]);
     const facts = pluginFacts();
     const forbidden = forbiddenArgs();
     assert.ok(forbidden.size > 0, "no forbidden argument was read");
-    for (const arg of plan.args) {
+    for (const arg of child.argv) {
       assert.ok(facts.literals.includes(arg), `${arg} is not a literal of the facts`);
       assert.ok(!forbidden.has(arg), `${arg} is on the forbidden list`);
     }
     for (const never of ["--allow-all", "--allow-all-tools", "--yolo", "--allow-all-paths", "--autopilot"]) {
-      assert.ok(!plan.args.includes(never), `${never} turns the CLI's own approvals off`);
+      assert.ok(!child.argv.includes(never), `${never} turns the CLI's own approvals off`);
     }
-    assert.equal(plan.env_set.COPILOT_HOME, "/s/copilot_home");
-    assert.equal(plan.env_set.COPILOT_AUTO_UPDATE, "false");
-    assert.deepEqual(Object.keys(plan.env_set).sort(), [...facts.env.set_names].sort(), "the start sets other variables than the facts name");
+    assert.ok(child.env.COPILOT_HOME.endsWith("/copilot_home"), child.env.COPILOT_HOME);
+    assert.equal(child.env.COPILOT_AUTO_UPDATE, "false");
+    for (const name of facts.env.set_names) assert.ok(name in child.env, `the start does not set ${name}`);
 
-    const files = Object.fromEntries(plan.files.map((file) => [file.path, file]));
-    assert.ok(files["copilot_home/config.json"], "the run's home has no config.json");
-    assert.equal(files["copilot_home/config.json"].link, "login", "the login is not linked from the user's home");
-    assert.ok(files["copilot_home/settings.json"]);
-    const settings = JSON.parse(files["copilot_home/settings.json"].text);
+    // The user's config.json is linked into the run's home where the host knows the user's home folder; here it does not, and says so.
+    assert.ok((await rig.engine.logTake()).some((line) => line.includes("cannot link the user's file .copilot/config.json")), "the plugin did not ask for the user's config.json");
+    const settings = JSON.parse(await writtenFile(rig, "/copilot_home/settings.json"));
     assert.equal(settings.remoteExport, false, "a session's history is synced to the user's account");
     assert.equal(settings.continueOnAutoMode, false, "a rate limit switches the session to another model");
-    assert.ok(files["copilot_home/hooks/bvn.json"], "the run's home has no hooks file");
-    const hooks = JSON.parse(files["copilot_home/hooks/bvn.json"].text);
+    const hooks = JSON.parse(await writtenFile(rig, "/copilot_home/hooks/bvn.json"));
     assert.equal(hooks.version, 1);
     const before = hooks.hooks.preToolUse;
     assert.equal(before.length, 1, "there is not one hook before every tool");
     assert.equal(before[0].exec, "/opt/bvn/bvn_relay");
-    assert.deepEqual(before[0].args, ["hook", "--conf", "/s/bvn_relay.json"]);
+    assert.deepEqual(before[0].args.slice(0, 2), ["hook", "--conf"]);
     assert.ok(!("bash" in before[0] || "powershell" in before[0] || "command" in before[0]), "the hook runs through a shell");
     assert.ok(before[0].timeoutSec > 30, "the CLI's clock for the hook ends before the relay's");
 
-    assert.equal(plan.rpc.length, 1);
-    assert.equal(plan.rpc[0].method, "initialize");
-    const client = plan.rpc[0].params.clientCapabilities;
-    assert.equal(client.fs.readTextFile, false);
-    assert.equal(client.terminal, false);
+    await process.awaitLines(1);
+    const handshake = process.lines()[0];
+    assert.equal(handshake.method, "initialize");
+    assert.equal(handshake.params.clientCapabilities.fs.readTextFile, false);
+    assert.equal(handshake.params.clientCapabilities.terminal, false);
   }));
 
 // A session opens in the stage root named like the project, with Beethoven's own server for the tools its caller serves; the CLI's answer names
 // the session and its options, and the session is moved to its own model and effort before its first prompt, which leads with the system prompt.
 test("CopilotCli.ASessionIsMovedToItsModelAndEffortBeforeItsPrompt", () =>
-  withPlugin({}, async (rig) => {
-    const lines = fixtureLines("server_from_docs.ndjson");
-    assert.ok(lines.length >= 4);
-    const said = await runVendor(rig.engine, `
-const started = start("server");
-const opened = open(started.state, "CALL", { model: "gpt-6-luna", effort: "high", system_prompt: "Be brief.", served_tools: ["read_file"] });
-const lines = ${JSON.stringify([lines[1], lines[2], lines[3]])};
-const first = feed(opened.state, [lines[0]]);
-const second = feed(first.state, [lines[1]]);
-const third = feed(second.state, [lines[2]]);
-globalThis.bvnCase = JSON.stringify({ open: opened.rpc, first, second: second.rpc, third: third.rpc });
-`);
-    assert.equal(said.open.length, 1);
-    assert.equal(said.open[0].method, "session/new");
-    const params = said.open[0].params;
-    assert.equal(params.cwd, "/s/project");
-    assert.equal(params.mcpServers.length, 1, "the session is not given Beethoven's server");
-    assert.equal(params.mcpServers[0].name, "bvn");
-    assert.equal(params.mcpServers[0].command, "/opt/bvn/bvn_relay");
+  withPlugin({ edit: proveServer, served: ["read_file"] }, async (rig) => {
+    const { call, process } = await calledAs(rig, { model: "gpt-6-luna", effort: "high", served_tools: ["read_file"],
+      messages: [message("system", "Be brief."), message("user", "Read notes.txt.")] });
+    await awaitWritten(rig, process, "session/new", 1);
+    const opened = withMethod(process.lines(), "session/new")[0];
+    assert.ok(opened.params.cwd.endsWith("/project"), opened.params.cwd);
 
-    const inits = eventsNamed(said.first.events, "init");
-    assert.equal(inits.length, 1);
-    assert.equal(inits[0].model, "gpt-6-luna");
-    assert.equal(said.first.rpc.length, 1);
-    assert.equal(said.first.rpc[0].method, "session/set_config_option");
-    assert.deepEqual(said.first.rpc[0].params, { sessionId: "SESSION-1", configId: "model", value: "gpt-6-luna" });
-    assert.equal(said.second.length, 1);
-    assert.deepEqual(said.second[0].params, { sessionId: "SESSION-1", configId: "reasoning_effort", value: "high" });
-    assert.equal(said.third.length, 1);
-    assert.equal(said.third[0].method, "session/prompt");
-    assert.equal(said.third[0].params.prompt[0].text, "Be brief.\n\nRead notes.txt.");
+    // The CLI's own turn (the fixture): its answer to the session lists the model and the effort, each is moved, then the prompt is sent.
+    const replay = docsReplay("server_from_docs.ndjson");
+    assert.ok(await replay.playUntil(process, replay.stepOf("session/set_config_option", 1) + 2), replay.why);
+    const moves = withMethod(process.lines(), "session/set_config_option");
+    assert.equal(moves.length, 2);
+    assert.deepEqual(moves[0].params, { sessionId: "SESSION-1", configId: "model", value: "gpt-6-luna" });
+    assert.deepEqual(moves[1].params, { sessionId: "SESSION-1", configId: "reasoning_effort", value: "high" });
+    await awaitWritten(rig, process, "session/prompt", 1);
+    const prompt = promptTextOf(withMethod(process.lines(), "session/prompt")[0]);
+    assert.ok(prompt.includes("Be brief.") && prompt.includes("Read notes.txt."), prompt);
+    assert.ok(prompt.indexOf("Be brief.") < prompt.indexOf("Read notes.txt."), "the system prompt does not lead");
+    // The tool step the CLI shows is paired with the hook that decided it: the hook of the view is sent before the turn goes on.
+    await rig.hookOf(fixtureLines("hooks_from_docs.ndjson")[0]);
+    assert.ok(await replay.play(process), replay.why);
+    assert.ok(!(await call).body.error);
+
+    // The session is given Beethoven's own server for the tools its caller serves.
+    assert.equal(opened.params.mcpServers.length, 1, "the session is not given Beethoven's server");
+    assert.equal(opened.params.mcpServers[0].name, "bvn");
+    assert.equal(opened.params.mcpServers[0].command, "/opt/bvn/bvn_relay");
   }));
 
 // An effort the session's model does not offer is not sent: the session goes straight to its prompt.
 test("CopilotCli.AnEffortTheModelDoesNotOfferIsNotSent", () =>
-  withPlugin({}, async (rig) => {
-    const lines = fixtureLines("server_from_docs.ndjson");
-    const said = await runVendor(rig.engine, `
-const opened = open(start("server").state, "CALL", { model: "claude-sonnet-5.5", effort: "max" });
-globalThis.bvnCase = JSON.stringify(feed(opened.state, [${JSON.stringify(lines[1])}]).rpc);
-`);
-    assert.equal(said.length, 1);
-    assert.equal(said[0].method, "session/prompt", "an effort the model does not offer was sent");
+  withPlugin({ edit: proveServer }, async (rig) => {
+    const { call, process } = await calledAs(rig, { model: "claude-sonnet-5.5", effort: "max" });
+    const replay = docsReplay("server_from_docs.ndjson");
+    assert.ok(await replay.playUntil(process, replay.stepOf("session/new") + 2), replay.why);
+    await awaitWritten(rig, process, "session/prompt", 1);
+    assert.equal(withMethod(process.lines(), "session/set_config_option").length, 0, "an effort the model does not offer was sent");
+    const reply = await endTurn(rig, process, call);
+    assert.ok(!reply.error, reply.error);
   }));
 
 // A session whose answer lists its models as a list rather than an option is moved with session/set_model.
-test("CopilotCli.ASessionThatListsItsModelsIsMovedBySetModel", () =>
-  withPlugin({}, async (rig) => {
-    const said = await runVendor(rig.engine, `
-const opened = open(start("server").state, "CALL", { model: "gpt-6-luna" });
-const answer = { tag: "new:CALL", result: { sessionId: "SESSION-1", models: { currentModelId: "claude-sonnet-5.5",
-                 availableModels: [{ modelId: "claude-sonnet-5.5" }, { modelId: "gpt-6-luna" }] } } };
-globalThis.bvnCase = JSON.stringify(feed(opened.state, [answer]).rpc);
-`);
-    assert.equal(said.length, 1);
-    assert.equal(said[0].method, "session/set_model");
-    assert.deepEqual(said[0].params, { sessionId: "SESSION-1", modelId: "gpt-6-luna" });
-  }));
+test("CopilotCli.ASessionThatListsItsModelsIsMovedBySetModel", async () => {
+  await withPlugin({ edit: proveServer }, async (rig) => {
+    const { call, process } = await calledAs(rig, { model: "gpt-6-luna" });
+    await nameSession(rig, process, MODEL_LIST);
+    await awaitWritten(rig, process, "session/set_model", 1);
+    const moved = withMethod(process.lines(), "session/set_model");
+    assert.equal(moved.length, 1);
+    assert.deepEqual(moved[0].params, { sessionId: "SESSION-1", modelId: "gpt-6-luna" });
+    assert.equal(withMethod(process.lines(), "session/prompt").length, 0, "the session was prompted before its model was set");
+    answerRequest(process, moved[0], {});
+    const reply = await endTurn(rig, process, call);
+    assert.ok(!reply.error, reply.error);
+  });
+  // A model the list does not hold is refused, and the session is neither moved nor prompted.
+  await withPlugin({ edit: proveServer }, async (rig) => {
+    const { call, process } = await calledAs(rig, { model: "no-such-model" });
+    await nameSession(rig, process, MODEL_LIST);
+    const reply = (await call).body;
+    assert.ok(reply.error && reply.error.includes("no-such-model"), "a model the list does not hold was not refused as gone");
+    assert.equal(withMethod(process.lines(), "session/set_model").length, 0);
+    assert.equal(withMethod(process.lines(), "session/prompt").length, 0);
+  });
+});
 
 // A model the session does not offer ends the call with an error that says the model is gone, and no prompt is sent; the same holds for a later
 // message that asks for such a model.
-test("CopilotCli.AModelTheCliDoesNotOfferIsGone", () =>
-  withPlugin({}, async (rig) => {
-    const lines = fixtureLines("server_from_docs.ndjson");
-    const said = await runVendor(rig.engine, `
-const opened = open(start("server").state, "CALL", { model: "no-such-model" });
-const fed = feed(opened.state, [${JSON.stringify(lines[1])}]);
-const other = open(start("server").state, "CALL", {});
-const kept = feed(other.state, [${JSON.stringify(lines[1])}, { tag: "prompt:CALL", result: { stopReason: "end_turn" } }]);
-const sent = v.cliSend({ call: "CALL", state: kept.state, model: "no-such-model", text: "Again." });
-const later = feed(sent.state, [{ tag: "set:CALL", result: {} }]);
-globalThis.bvnCase = JSON.stringify({ fed, sent: sent.rpc, later });
-`);
-    const errors = eventsNamed(said.fed.events, "error");
-    assert.equal(errors.length, 1);
-    assert.equal(errors[0].gone, true, "the error does not say the model is gone");
-    assert.equal(eventsNamed(said.fed.events, "turn_end").length, 1);
-    assert.deepEqual(said.fed.rpc, [], "a message was sent for a model the CLI does not offer");
-    const laterErrors = eventsNamed(said.later.events, "error");
-    assert.equal(laterErrors.length, 1, "a later message's model the CLI does not offer was not refused");
-    assert.equal(laterErrors[0].gone, true);
-    assert.deepEqual(said.later.rpc, [], "the later message was prompted on a model the CLI does not offer");
-  }));
+test("CopilotCli.AModelTheCliDoesNotOfferIsGone", async () => {
+  await withPlugin({ edit: proveServer }, async (rig) => {
+    const { call, process } = await calledAs(rig, { model: "no-such-model" });
+    await nameSession(rig, process, MODEL_OPTION);
+    const reply = (await call).body;
+    assert.ok(reply.error, "the call did not fail");
+    assert.ok(reply.error.includes("no-such-model"), `the error does not name the model: ${reply.error}`);
+    assert.equal(withMethod(process.lines(), "session/set_config_option").length, 0, "a session was moved to a model the CLI does not offer");
+    assert.equal(withMethod(process.lines(), "session/prompt").length, 0, "a message was sent for a model the CLI does not offer");
+  });
+  await withPlugin({ edit: proveServer }, async (rig) => {
+    const one = rig.post("First.", { conversation: "plan-run-1", model: "claude-sonnet-5.5", messages: [message("user", "First.")] });
+    const process = await rig.server(0);
+    await nameSession(rig, process, MODEL_OPTION);
+    assert.ok(!(await endTurn(rig, process, one)).error);
+    const two = rig.post("Again.", { conversation: "plan-run-1", model: "no-such-model",
+      messages: [message("user", "First."), message("assistant", "Done."), message("user", "Again.")] });
+    await nameNthSession(rig, process, 2, "SESSION-2", MODEL_OPTION);
+    const refused = (await two).body;
+    assert.ok(refused.error && refused.error.includes("no-such-model"), "a later message's model the CLI does not offer was not refused");
+    assert.equal(withMethod(process.lines(), "session/prompt").length, 1, "the later message was sent on a model the CLI does not offer");
+  });
+});
 
 // A session the CLI refuses because the user must log in first ends the call with an error that says so.
-test("CopilotCli.ASessionRefusedForALoginEndsWithAnAuthError", () =>
-  withPlugin({}, async (rig) => {
-    const said = await runVendor(rig.engine, `
-const opened = open(start("server").state, "CALL", {});
-const answer = { tag: "new:CALL", error: { code: -32000, message: "Authentication required" } };
-globalThis.bvnCase = JSON.stringify(feed(opened.state, [answer]).events);
-`);
-    const errors = eventsNamed(said, "error");
-    assert.equal(errors.length, 1);
-    assert.equal(errors[0].auth, true);
-    assert.equal(errors[0].text, "Authentication required");
-    assert.equal(eventsNamed(said, "turn_end").length, 1);
-  }));
+test("CopilotCli.ASessionRefusedForALoginEndsWithAnAuthError", async () => {
+  const login = { code: -32000, message: "Authentication required" };
+  await withPlugin({ edit: proveServer }, async (rig) => {
+    const { call, process } = await calledAs(rig);
+    await awaitWritten(rig, process, "session/new", 1);
+    failRequest(process, withMethod(process.lines(), "session/new")[0], login);
+    const reply = (await call).body;
+    assert.equal(reply.auth_required, true, "a refusal for a login was not marked as the account's fault");
+    assert.equal(reply.error, "Authentication required");
+  });
+  // The code is an auth error whichever request it answers: the prompt, and the switch of the session's model.
+  await withPlugin({ edit: proveServer }, async (rig) => {
+    const { call, process } = await calledAs(rig);
+    await nameSession(rig, process, MODEL_OPTION);
+    await awaitWritten(rig, process, "session/prompt", 1);
+    failRequest(process, withMethod(process.lines(), "session/prompt")[0], login);
+    assert.equal((await call).body.auth_required, true, "a refused prompt was not marked as the account's fault");
+  });
+  await withPlugin({ edit: proveServer }, async (rig) => {
+    const { call, process } = await calledAs(rig, { model: "gpt-6-luna" });
+    await nameSession(rig, process, MODEL_OPTION);
+    await awaitWritten(rig, process, "session/set_config_option", 1);
+    failRequest(process, withMethod(process.lines(), "session/set_config_option")[0], login);
+    assert.equal((await call).body.auth_required, true, "a refused switch was not marked as the account's fault");
+  });
+});
 
-// The turn of the fixture folds to its events: the reply is the text after the last tool call, the tool step is seen once (paired with its hook by
-// the call's own caller, since the hook names no call id) and ends under its own id, a thought is a heartbeat, the permission request is the call
-// itself with the options to allow it once or refuse it once (never the one that allows for good), and the prompt's answer gives the usage, cache in
-// the input and thought in the output.
-test("CopilotCli.TheTurnFromTheDocsFoldsToItsReplyToolsAndUsage", () =>
-  withPlugin({}, async (rig) => {
-    const lines = fixtureLines("server_from_docs.ndjson");
-    assert.ok(lines.length >= 5);
-    const said = await runVendor(rig.engine, `
-const opened = open(start("server").state, "CALL", { model: "gpt-6-luna", effort: "high" });
-const ready = feed(opened.state, ${JSON.stringify([lines[1], lines[2], lines[3]])});
-globalThis.bvnCase = JSON.stringify(feed(ready.state, ${JSON.stringify(lines.slice(4))}).events);
-`);
-    const replies = eventsNamed(said, "reply");
-    assert.equal(replies.length, 1);
-    assert.equal(replies[0].text, "The file holds two lines.", "the narration before the tool call was kept");
-    const seen = eventsNamed(said, "tool_seen");
-    assert.equal(seen.length, 1, "the tool step was not seen exactly once");
-    assert.equal(seen[0].tool, "view");
-    assert.equal(seen[0].call_id, "");
-    assert.equal(seen[0].caller, "CALL");
-    const done = eventsNamed(said, "tool_done");
-    assert.equal(done.length, 1);
-    assert.equal(done[0].call_id, "TOOL-1");
-    assert.equal(eventsNamed(said, "heartbeat").length, 1);
-    const asked = eventsNamed(said, "permission");
-    assert.equal(asked.length, 1);
-    assert.equal(asked[0].call, "CALL");
-    assert.equal(asked[0].tool, "bash");
-    assert.equal(asked[0].served_tool, "run");
-    assert.equal(asked[0].served_args.line, "git status");
-    assert.equal(asked[0].allow_option, "OPTION-ALLOW-ONCE");
-    assert.equal(asked[0].reject_option, "OPTION-REJECT-ONCE");
-    const usage = eventsNamed(said, "usage");
-    assert.equal(usage.length, 1);
-    assert.equal(usage[0].input, 2000);
-    assert.equal(usage[0].cached, 800);
-    assert.equal(usage[0].output, 52);
-    assert.equal(eventsNamed(said, "turn_end").length, 1);
-  }));
+// The turn of the fixture: the reply is the text after the last tool call, a permission request is the call itself put to the serve handler with
+// the options to allow it once or refuse it once (never the one that allows for good) and answered by the option the verdict asks for, a thought
+// is no part of the reply, the prompt's answer gives the usage (cache in the input, thought in the output); a tool step the CLI shows is not
+// the call's reply; and a session that lists its models as an option is moved before its first prompt.
+test("CopilotCli.TheTurnFromTheDocsFoldsToItsReplyToolsAndUsage", async () => {
+  await withPlugin({ edit: proveServer }, async (rig) => {
+    rig.engine.logStart();
+    const { call, process } = await calledAs(rig, { model: "gpt-6-luna", effort: "high", conversation: "plan-run-1" });
+    const replay = docsReplay("server_from_docs.ndjson");
+    // The CLI's own tool step is paired with the hook that decided it: the host's hook for the view is sent once the session is named.
+    assert.ok(await replay.playUntil(process, replay.stepOf("session/set_config_option", 1) + 2), replay.why);
+    await rig.hookOf(fixtureLines("hooks_from_docs.ndjson")[0]);
+    assert.ok(await replay.playUntil(process, replay.steps.length - 1), replay.why);
 
-// A permission's options are told apart by each option's own class field alone, whatever their ids are: the event carries the id of the option that
-// allows the call once and of the one that refuses it once, an option whose id reads like a class but whose class is another is not it, a request
-// that offers neither gives empty ids, and a request with no id is no request. The tool is read with the server the request's own session was
-// given, not the one the process was started with.
+    await rig.engine.changed(() => rig.state.permits.length >= 1, "the permission request was never put to the serve handler");
+    const asked = rig.state.permits[0].request;
+    assert.equal(asked.tool, "bash");
+    assert.equal(asked.allow_option, "OPTION-ALLOW-ONCE");
+    assert.equal(asked.reject_option, "OPTION-REJECT-ONCE");
+    assert.deepEqual((await answerTo(rig, process, 7)).result, { outcome: { outcome: "selected", optionId: "OPTION-ALLOW-ONCE" } });
+
+    assert.ok(await replay.play(process), replay.why);
+    const reply = (await call).body;
+    assert.ok(!reply.error, reply.error);
+    assert.equal(reply.content, "The file holds two lines.", "the narration before the tool call was kept");
+    assert.equal(reply.prompt_tokens, 2000);
+    assert.equal(reply.cached_tokens, 800);
+    assert.equal(reply.completion_tokens, 52);
+    assert.deepEqual((await rig.engine.logTake()).filter((line) => line.includes("[WARN ") && line.includes("usage")), [], "something was said about the response's usage");
+
+    // The answer to a switch lists the options the session offers from then on: a later message that names a model the listing lacks is refused.
+    const prompts = withMethod(process.lines(), "session/prompt").length;
+    const later = rig.post("Again.", { conversation: "plan-run-1", model: "no-such-model",
+      messages: [message("user", "Read notes.txt."), message("assistant", "The file holds two lines."), message("user", "Again.")] });
+    await nameNthSession(rig, process, 2, "SESSION-2", MODEL_OPTION);
+    const laterBody = (await later).body;
+    assert.ok(laterBody.error && laterBody.error.includes("no-such-model"), "a model the CLI does not offer was not refused");
+    assert.equal(withMethod(process.lines(), "session/prompt").length, prompts, "a model the session no longer offers was prompted");
+  });
+  // A session whose answer lists no models is moved to the model asked for; when the switch's answer then lists the models and that one is
+  // not among them, the call ends with an error that says the model is gone and no prompt is sent.
+  await withPlugin({ edit: proveServer }, async (rig) => {
+    const { call, process } = await calledAs(rig, { model: "no-such-model" });
+    await nameSession(rig, process, {});
+    await awaitWritten(rig, process, "session/set_config_option", 1);
+    const first = withMethod(process.lines(), "session/set_config_option")[0];
+    assert.equal(first.params.value, "no-such-model");
+    answerRequest(process, first, MODEL_OPTION);
+    const reply = (await call).body;
+    assert.ok(reply.error && reply.error.includes("no-such-model"), "a model the switch's own listing lacks was not refused as gone");
+    assert.equal(withMethod(process.lines(), "session/prompt").length, 0, "a prompt was sent on a model the session does not offer");
+  });
+});
+
+// A permission's options are told apart by each option's own class field alone, whatever their ids are: the request put to the serve handler
+// carries the id of the option that allows the call once and of the one that refuses it once, an option whose id reads like a class but whose
+// class is another is not it, a request that offers neither is cancelled, and a request with no id is no request. The tool is read with the
+// server the session was given.
 test("CopilotCli.APermissionsOptionsAreToldApartByTheirClassAlone", () =>
-  withPlugin({}, async (rig) => {
-    const said = await runVendor(rig.engine, `
-const opened = open(start("server").state, "CALL", { served_tools: ["read_file"], server_name: "lead" });
-const ready = feed(opened.state, [{ tag: "new:CALL", result: { sessionId: "SESSION-1" } }]);
-const request = (id, options) => ({ id, method: "session/request_permission", params: { sessionId: "SESSION-1",
-  toolCall: { toolCallId: "TOOL-7", title: "Read a file", rawInput: { path: "notes.txt" },
-              _meta: { "github.com/copilot": { toolName: "lead-read_file" } } }, options } });
-const told = feed(ready.state, [request(3, [{ optionId: "OPTION-C", kind: "reject_once" },
-  { optionId: "allow_once", kind: "allow_always" }, { optionId: "OPTION-A", kind: "allow_once" }])]).events;
-const neither = feed(ready.state, [request(4, [{ optionId: "allow_once", kind: "allow_always" },
-  { optionId: "reject_once" }])]).events;
-const unasked = feed(ready.state, [request(undefined, [])]).events;
-globalThis.bvnCase = JSON.stringify({ told, neither, unasked });
-`);
-    assert.equal(said.told.length, 1);
-    assert.equal(said.told[0].name, "permission");
-    assert.equal(said.told[0].call, "CALL");
-    assert.equal(said.told[0].call_id, "TOOL-7");
-    assert.equal(said.told[0].allow_option, "OPTION-A", "the option that allows once was not found by its class");
-    assert.equal(said.told[0].reject_option, "OPTION-C", "the option that refuses once was not found by its class");
-    assert.equal(said.told[0].tool, "lead-read_file");
-    assert.equal(said.told[0].mcp_server, "lead", "the tool was not read with the server its session was given");
-    assert.equal(said.told[0].served, "read_file");
-    assert.equal(said.neither.length, 1);
-    assert.equal(said.neither[0].allow_option, "", "an option was matched by its id");
-    assert.equal(said.neither[0].reject_option, "");
-    assert.deepEqual(said.unasked, [], "a request with no id was read as a request");
+  withPlugin({ edit: proveServer, served: ["read_file"] }, async (rig) => {
+    const { call, process } = await calledAs(rig, { served_tools: ["read_file"] });
+    await nameSession(rig, process);
+    await awaitWritten(rig, process, "session/prompt", 1);
+    const request = (id, options) => ({ id, method: "session/request_permission", params: { sessionId: "SESSION-1",
+      toolCall: { toolCallId: "TOOL-7", title: "Read a file", rawInput: { path: "notes.txt" },
+                  _meta: { "github.com/copilot": { toolName: "bvn-read_file" } } }, options } });
+    sayLine(process, request(3, [{ optionId: "OPTION-C", kind: "reject_once" }, { optionId: "allow_once", kind: "allow_always" },
+      { optionId: "OPTION-A", kind: "allow_once" }]));
+    await rig.engine.changed(() => rig.state.permits.length >= 1, "the first request");
+    const told = rig.state.permits[0].request;
+    assert.equal(told.call_id, "TOOL-7");
+    assert.equal(told.allow_option, "OPTION-A", "the option that allows once was not found by its class");
+    assert.equal(told.reject_option, "OPTION-C", "the option that refuses once was not found by its class");
+    assert.equal(told.tool, "bvn-read_file");
+    assert.deepEqual((await answerTo(rig, process, 3)).result, { outcome: { outcome: "selected", optionId: "OPTION-A" } });
+
+    sayLine(process, request(4, [{ optionId: "allow_once", kind: "allow_always" }, { optionId: "reject_once" }]));
+    await rig.engine.changed(() => rig.state.permits.length >= 2, "the second request");
+    assert.equal(rig.state.permits[1].request.allow_option, "", "an option was matched by its id");
+    assert.equal(rig.state.permits[1].request.reject_option, "");
+    assert.deepEqual((await answerTo(rig, process, 4)).result, { outcome: { outcome: "cancelled" } }, "a request that offers neither was not cancelled");
+
+    sayLine(process, request(undefined, []));
+    await rig.settle();
+    assert.equal(rig.state.permits.length, 2, "a request with no id was read as a request");
+
+    // The request's tool is filled from the same entry of the table as a hook's: an argument the model put under another name the entry lists is
+    // served under the entry's own, and the call's own arguments hold it there.
+    sayLine(process, { id: 5, method: "session/request_permission", params: { sessionId: "SESSION-1",
+      toolCall: { toolCallId: "TOOL-8", title: "Read a file", rawInput: { file_path: "notes.txt", view_range: [3, 9] },
+                  _meta: { "github.com/copilot": { toolName: "view" } } },
+      options: [{ optionId: "OPTION-A", kind: "allow_once" }, { optionId: "OPTION-C", kind: "reject_once" }] } });
+    await rig.engine.changed(() => rig.state.permits.length >= 3, "the third request");
+    const filled = rig.state.permits[2].request;
+    assert.equal(filled.tool, "view");
+    assert.equal(filled.call_id, "TOOL-8");
+    assert.equal(filled.served_tool, "read_file");
+    assert.deepEqual(filled.served_args, { path: "notes.txt", from: "3", to: "9" }, "an argument under a name the entry lists was not served under the entry's own");
+    assert.equal(filled.rewrite_key, "path");
+    await endTurn(rig, process, call);
   }));
 
-// A tool step the CLI shows is paired with the hook that decided it by the call whose session it is: seen once, under no id and with that call as
-// its caller, named by Copilot's own member before the step's title, marked when it starts a subagent, and ended under its own id whether it
-// completed or failed.
-test("CopilotCli.AToolStepIsPairedByItsSessionsCallAndEndsUnderItsOwnId", () =>
-  withPlugin({}, async (rig) => {
-    const said = await runVendor(rig.engine, `
-const opened = open(start("server").state, "CALL", {});
-const ready = feed(opened.state, [{ tag: "new:CALL", result: { sessionId: "SESSION-1" } }]);
-const update = (u) => ({ method: "session/update", params: { sessionId: "SESSION-1", update: u } });
-const step = { sessionUpdate: "tool_call", toolCallId: "TOOL-9", title: "Delegating",
-               _meta: { "github.com/copilot": { toolName: "task" } } };
-globalThis.bvnCase = JSON.stringify(feed(ready.state, [update(step), update(step),
-  update({ sessionUpdate: "tool_call_update", toolCallId: "TOOL-9", status: "in_progress" }),
-  update({ sessionUpdate: "tool_call_update", toolCallId: "TOOL-9", status: "failed" }),
-  update({ sessionUpdate: "tool_call", toolCallId: "TOOL-10", title: "view" })]).events);
-`);
-    assert.equal(said.length, 3, JSON.stringify(said));
-    assert.equal(said[0].name, "tool_seen");
-    assert.equal(said[0].tool, "task");
-    assert.equal(said[0].spawn, true, "the step that starts a subagent is not marked");
-    assert.equal(said[0].call_id, "", "the step was paired by an id its hook never names");
-    assert.equal(said[0].caller, "CALL");
-    assert.equal(said[1].name, "tool_done");
-    assert.equal(said[1].call_id, "TOOL-9", "the step's own id was not told at its end");
-    assert.equal(said[1].caller ?? "", "");
-    assert.equal(said[2].name, "tool_seen");
-    assert.equal(said[2].tool, "view");
-    assert.ok(!("spawn" in said[2]));
-    assert.equal(said[2].caller, "CALL");
-  }));
+// A later message of a conversation that names the model the session is on is prompted at once; one that names another model is given a session
+// of its own on the same process, which is moved to that model by its model option when it listed one, by session/set_model when it listed its
+// models as a list, and then prompted.
+test("CopilotCli.ALaterMessageThatNamesAnotherModelMovesTheSessionFirst", async () => {
+  const conversation = (text, history) => ({ conversation: "plan-run-1", messages: [...history, message("user", text)] });
+  for (const [form, listing, method, moveOf] of [
+    ["option", MODEL_OPTION, "session/set_config_option", { configId: "model", value: "gpt-6-luna" }],
+    ["list", MODEL_LIST, "session/set_model", { modelId: "gpt-6-luna" }],
+  ]) {
+    await withPlugin({ edit: proveServer }, async (rig) => {
+      const one = rig.post("First.", { ...conversation("First.", []), model: "claude-sonnet-5.5" });
+      const process = await rig.server(0);
+      await nameSession(rig, process, listing);
+      assert.ok(!(await endTurn(rig, process, one, 1)).error);
+      const history = [message("user", "First."), message("assistant", "Done.")];
 
-// A later message that names another model moves the session first, on the same session: by its model option when the session listed one, by
-// session/set_model when it listed its models as a list. The message waits for the move's answer and is sent then; the session is on that model
-// from then on (the answer lists nothing), so the next message that names it is sent at once, as is a message that names the model the session was
-// on all along.
-test("CopilotCli.ALaterMessageThatNamesAnotherModelMovesTheSessionFirst", () =>
-  withPlugin({}, async (rig) => {
-    const said = await runVendor(rig.engine, `
-const turn = (listing) => {
-  const opened = open(start("server").state, "CALL", {});
-  const named = feed(opened.state, [{ tag: "new:CALL", result: Object.assign({ sessionId: "SESSION-1" }, listing) },
-                                    { tag: "prompt:CALL", result: { stopReason: "end_turn" } }]);
-  const same = v.cliSend({ call: "CALL", state: named.state, model: "claude-sonnet-5.5", text: "Same." });
-  const sent = v.cliSend({ call: "CALL", state: named.state, model: "gpt-6-luna", text: "Again." });
-  const moved = feed(sent.state, [{ tag: "set:CALL", result: {} }]);
-  const next = v.cliSend({ call: "CALL", state: moved.state, model: "gpt-6-luna", text: "Once more." });
-  return { same: same.rpc, sent: sent.rpc, moved: moved.rpc, events: moved.events, next: next.rpc };
-};
-const ids = ["claude-sonnet-5.5", "gpt-6-luna"];
-globalThis.bvnCase = JSON.stringify({
-  option: turn({ configOptions: [{ id: "model", currentValue: ids[0], options: ids.map((value) => ({ value })) }] }),
-  list: turn({ models: { currentModelId: ids[0], availableModels: ids.map((modelId) => ({ modelId })) } }) });
-`);
-    const promptOf = (rpc) => (rpc.length === 1 && rpc[0].method === "session/prompt" ? rpc[0].params.prompt[0].text : `not one prompt: ${JSON.stringify(rpc)}`);
-    assert.equal(said.option.sent.length, 1);
-    assert.equal(said.option.sent[0].method, "session/set_config_option");
-    assert.deepEqual(said.option.sent[0].params, { sessionId: "SESSION-1", configId: "model", value: "gpt-6-luna" });
-    assert.equal(said.option.sent[0].tag, "set:CALL");
-    assert.equal(said.list.sent.length, 1);
-    assert.equal(said.list.sent[0].method, "session/set_model");
-    assert.deepEqual(said.list.sent[0].params, { sessionId: "SESSION-1", modelId: "gpt-6-luna" });
-    assert.equal(said.list.sent[0].tag, "set:CALL");
-    for (const one of [said.option, said.list]) {
-      assert.equal(promptOf(one.same), "Same.", "a message that names the session's own model moved it");
-      assert.equal(promptOf(one.moved), "Again.", "the message did not wait for the move and follow it");
-      assert.deepEqual(one.events, []);
-      assert.equal(promptOf(one.next), "Once more.", "the session is not on the model it was moved to");
-    }
-  }));
+      // The model the session is on: sent at once.
+      const same = rig.post("Same.", { ...conversation("Same.", history), model: "claude-sonnet-5.5" });
+      assert.ok(!(await endTurn(rig, process, same, 2)).error);
+      assert.ok(promptTextOf(withMethod(process.lines(), "session/prompt")[1]).includes("Same."), form);
+      assert.equal(withMethod(process.lines(), method).length, 0, `${form}: a message that names the session's own model moved it`);
 
-// Each hook input of the fixture becomes the call Beethoven decides: the CLI's own tools as the served tools with their arguments (the arguments
-// sent as JSON text or as an object), a tool of Beethoven's server by its <server>-<tool> name, a shell command sent to the background refused, and
-// a subagent's call served under the call whose session it came from.
+      // Another model: a session of its own on the same process, moved to the model, then prompted.
+      const more = [...history, message("user", "Same."), message("assistant", "Done.")];
+      const again = rig.post("Again.", { ...conversation("Again.", more), model: "gpt-6-luna" });
+      await nameNthSession(rig, process, 2, "SESSION-2", listing);
+      assert.equal(rig.servers.length, 1, `${form}: a message that names another model started a process of its own`);
+      await awaitWritten(rig, process, method, 1);
+      const sent = withMethod(process.lines(), method)[0];
+      assert.deepEqual(sent.params, { sessionId: "SESSION-2", ...moveOf }, form);
+      assert.equal(withMethod(process.lines(), "session/prompt").length, 2, `${form}: the message did not wait for the move`);
+      answerRequest(process, sent, {});
+      assert.ok(!(await endTurn(rig, process, again, 3)).error);
+      assert.ok(promptTextOf(withMethod(process.lines(), "session/prompt")[2]).includes("Again."), form);
+    });
+  }
+});
+
+// Each hook input of the fixture becomes the call Beethoven decides, and each decision the hook's answer: the CLI's own tools as the served
+// tools with their arguments (sent as JSON text or as an object), a tool of Beethoven's server by its <server>-<tool> name, a shell command sent
+// to the background refused, and a subagent's call served under the call whose session it came from; an allow that keeps the call prints a plain
+// allow, an allow that rewrote a command carries the whole input with the command kept in the foreground, a deny carries its reason. A tool of
+// the table is filled the way its entry says (the served tool, each served argument, the argument a rewrite replaces, a refusal), and a tool
+// the table denies is denied.
 test("CopilotCli.EachHookInputBecomesTheCallBeethovenDecides", () =>
-  withPlugin({}, async (rig) => {
+  withPlugin({ edit: proveServer, served: ["read_file"] }, async (rig) => {
+    const { process } = await calledAs(rig, { served_tools: ["read_file"] });
+    await nameSession(rig, process);
     const inputs = fixtureLines("hooks_from_docs.ndjson");
     assert.equal(inputs.length, 7);
-    const said = await runVendor(rig.engine, `
-const opened = open(start("server").state, "CALL", { served_tools: ["read_file"] });
-const ready = feed(opened.state, [{ tag: "new:CALL", result: { sessionId: "SESSION-1" } }]);
-const inputs = ${JSON.stringify(inputs)};
-globalThis.bvnCase = JSON.stringify(inputs.map((input) => v.cliHook({ state: ready.state, input, facts }).call));
-`);
-    assert.equal(said.length, 7);
-    assert.equal(said[0].served_tool, "read_file");
-    assert.deepEqual(said[0].served_args, { path: "notes.txt", from: "3", to: "9" });
-    assert.equal(said[0].rewrite_key, "path");
-    assert.equal(said[0].caller, "CALL");
-    assert.equal(said[1].served_tool, "run");
-    assert.equal(said[1].served_args.line, "git status");
-    assert.equal(said[1].rewrite_key, "command");
-    assert.equal(said[1].refusal ?? "", "");
-    assert.equal(said[2].served_tool, "create_file");
-    assert.deepEqual(said[2].served_args, { path: "new.txt", text: "hello\n" });
-    assert.equal(said[3].served_tool, "replace_text");
-    assert.deepEqual(said[3].served_args, { path: "notes.txt", old: "one", new: "two", all: false });
-    assert.equal(said[4].mcp_server, "bvn");
-    assert.equal(said[4].served, "read_file");
-    assert.equal(said[5].refusal, "serve.no_background", "a command sent to the background was not refused");
-    assert.equal(said[6].caller, "CALL", "a subagent's call is not served under the call that started it");
-  }));
+    const seen = [];
+    for (const input of inputs) seen.push(await rig.throughTheHandler(input));
+    const served = (at) => seen[at].served;
+    assert.equal(served(0).served_tool, "read_file");
+    assert.deepEqual(served(0).args, { path: "notes.txt", from: "3", to: "9" });
+    assert.equal(served(0).rewrite_key, "path");
+    assert.notEqual(served(0).caller, "");
+    assert.equal(served(1).served_tool, "run");
+    assert.equal(served(1).args.line, "git status");
+    assert.equal(served(1).rewrite_key, "command");
+    assert.equal(served(2).served_tool, "create_file");
+    assert.deepEqual(served(2).args, { path: "new.txt", text: "hello\n" });
+    assert.equal(served(3).served_tool, "replace_text");
+    assert.deepEqual(served(3).args, { path: "notes.txt", old: "one", new: "two", all: false });
+    assert.equal(served(4).mcp_server, "bvn");
+    assert.equal(served(4).vendor_tool, "bvn-read_file");
+    assert.equal(served(5).refusal, "serve.no_background", "a command sent to the background was not refused");
+    assert.equal(served(6).caller, served(0).caller, "a subagent's call is not served under the call that started it");
 
-// A decision becomes the hook's answer: an allow that keeps the call prints a plain allow, an allow that rewrote a command carries the whole input
-// with the command kept in the foreground, a deny carries its reason, and a permission request is answered with the option the decision asks for, or
-// cancelled when the CLI offered none.
-test("CopilotCli.EachDecisionBecomesTheHooksAnswer", () =>
-  withPlugin({}, async (rig) => {
-    const said = await runVendor(rig.engine, `
-const reply = (decision, request) => v.cliHookReply({ state: {}, decision, request });
-globalThis.bvnCase = JSON.stringify([
-  reply({ hook: "tool", allow: true }),
-  reply({ hook: "tool", allow: true, rewrite_key: "command", args: { command: "git status", detach: true } }),
-  reply({ hook: "tool", allow: false, reason: "Not in this project." }),
-  reply({ hook: "permission", allow: true }, { allow_option: "OPTION-ALLOW-ONCE", reject_option: "OPTION-REJECT-ONCE" }),
-  reply({ hook: "permission", allow: false }, { allow_option: "OPTION-ALLOW-ONCE" }),
-]);
-`);
-    assert.equal(said.length, 5);
-    const printed = (answer) => JSON.parse(answer.stdout);
-    assert.deepEqual(printed(said[0]), { permissionDecision: "allow" });
-    assert.deepEqual(printed(said[1]), { permissionDecision: "allow", modifiedArgs: { command: "git status", mode: "sync" } });
-    assert.deepEqual(printed(said[2]), { permissionDecision: "deny", permissionDecisionReason: "Not in this project." });
-    for (let i = 0; i < 3; i += 1) assert.equal(said[i].exit_code, 0);
-    assert.deepEqual(said[3].reply.result, { outcome: { outcome: "selected", optionId: "OPTION-ALLOW-ONCE" } });
-    assert.deepEqual(said[4].reply.result, { outcome: { outcome: "cancelled" } });
+    // The tools the table fills, each as its function filled it (the inputs no recording holds are written from the functions).
+    const filled = [
+      [{ toolName: "view", toolArgs: { path: "notes.txt", view_range: [5, -1] } }, "read_file", { path: "notes.txt", from: "5" }, "path"],
+      [{ toolName: "view", toolArgs: { file_path: "notes.txt", view_range: [0, 4] } }, "read_file", { path: "notes.txt", from: "1", to: "4" }, "path"],
+      [{ toolName: "powershell", toolArgs: { command: "Get-ChildItem" } }, "run", { line: "Get-ChildItem", cwd: "" }, "command"],
+      [{ toolName: "glob", toolArgs: { pattern: "**/*.md", dir: "docs" } }, "list_files", { path: "docs", pattern: "**/*.md" }, "path"],
+      [{ toolName: "grep", toolArgs: { pattern: "heron", path: "src", type: "ts", "-i": true } }, "search", { text: "heron", path: "src", glob: "*.ts", regex: true, ignore_case: true }, "path"],
+      [{ toolName: "web_fetch", toolArgs: { url: "https://example.com/harbour" } }, "web", { url: "https://example.com/harbour" }, undefined],
+    ];
+    for (const [input, tool, args, rewriteKey] of filled) {
+      const one = await rig.throughTheHandler({ sessionId: "SESSION-1", ...input });
+      assert.ok(one.served, `${input.toolName} reached no served call: ${JSON.stringify(one.answer)}`);
+      assert.equal(one.served.served_tool, tool, input.toolName);
+      assert.deepEqual(one.served.args, args, input.toolName);
+      if (rewriteKey !== undefined) assert.equal(one.served.rewrite_key, rewriteKey, input.toolName);
+    }
+    for (const [input, refusal] of [[{ toolName: "powershell", toolArgs: { command: "npm run dev", detach: true } }, "serve.no_background"],
+      [{ toolName: "rg", toolArgs: { pattern: "heron", glob: "*.md", type: "ts", multiline: true } }, "serve.no_multiline"]]) {
+      const one = await rig.throughTheHandler({ sessionId: "SESSION-1", ...input });
+      assert.equal(one.served?.refusal, refusal, input.toolName);
+    }
+    // A tool the table denies is denied, and says why in words the host holds.
+    const tools = pluginFacts().tools;
+    assert.ok(Object.keys(tools).length > 0);
+    const tells = new Set(["serve.denied", "serve.no_background", "serve.no_interactive"]);
+    for (const [name, entry] of Object.entries(tools)) {
+      if (entry.form !== "deny") continue;
+      assert.ok(tells.has(entry.tell), `${name} is denied with no known tell`);
+      const one = await rig.throughTheHandler({ sessionId: "SESSION-1", toolName: name, toolArgs: {} });
+      assert.equal(one.served?.refusal, entry.tell, `${name} is denied with another word than its tell`);
+    }
+    assert.equal(tools.bash.shell, "posix_sh");
+    assert.equal(tools.powershell.shell, "powershell");
+
+    // The decisions as the hook prints them.
+    rig.state.verdict = { allow: true };
+    const allowed = (await rig.throughTheHandler(inputs[0])).answer;
+    assert.equal(allowed.permissionDecision, "allow");
+    // The read's entry rewrites its path, so an allow carries the call's own arguments back.
+    assert.deepEqual(allowed.modifiedArgs, { path: "notes.txt", view_range: [3, 9] });
+    rig.state.verdict = { allow: true, args: { command: "git status", detach: true }, rewrite_key: "command" };
+    assert.deepEqual((await rig.throughTheHandler(inputs[1])).answer, { permissionDecision: "allow", modifiedArgs: { command: "git status", description: "Show the working tree", mode: "sync" } });
+    rig.state.verdict = { allow: false, reason: "Not in this project.", answer: "" };
+    assert.deepEqual((await rig.throughTheHandler(inputs[0])).answer, { permissionDecision: "deny", permissionDecisionReason: "Not in this project." });
   }));
 
 // A stop cancels the call's session and kills nothing, since the one process carries every other agent; a call stopped before the CLI named its
 // session is never prompted: the session's answer ends its turn.
-test("CopilotCli.AStopCancelsTheSessionAndKillsNothing", () =>
-  withPlugin({}, async (rig) => {
-    const lines = fixtureLines("server_from_docs.ndjson");
-    const said = await runVendor(rig.engine, `
-const opened = open(start("server").state, "CALL", {});
-const early = v.cliStop({ call: "CALL", state: opened.state });
-const answered = feed(early.state, [${JSON.stringify(lines[1])}]);
-const again = open(start("server").state, "CALL", {});
-const running = feed(again.state, [${JSON.stringify(lines[1])}]);
-const stopped = v.cliStop({ call: "CALL", state: running.state });
-globalThis.bvnCase = JSON.stringify({ early, answered, stopped });
-`);
-    assert.equal(said.early.kill ?? false, false);
-    assert.deepEqual(said.early.rpc ?? [], [], "a stop wrote to a session the CLI has not named");
-    assert.deepEqual(said.answered.rpc, [], "a call stopped before its session was named was prompted");
-    assert.equal(eventsNamed(said.answered.events, "turn_end").length, 1);
-    assert.equal(said.stopped.kill ?? false, false, "a stop kills the process every other agent runs on");
-    assert.equal(said.stopped.rpc.length, 1);
-    assert.equal(said.stopped.rpc[0].method, "session/cancel");
-    assert.equal(said.stopped.rpc[0].params.sessionId, "SESSION-1");
-  }));
-
-// Every tool the table denies tells the model why in words the host holds, and the shell tools name the shell each runs in.
-test("CopilotCli.EveryDeniedToolSpeaksATellAndEveryShellIsNamed", () => {
-  const tools = pluginFacts().tools;
-  assert.ok(Object.keys(tools).length > 0);
-  const tells = new Set(["serve.denied", "serve.no_background", "serve.no_interactive"]);
-  for (const [name, entry] of Object.entries(tools)) {
-    if (entry.form === "deny") assert.ok(tells.has(entry.tell), `${name} is denied with no known tell`);
-  }
-  assert.equal(tools.bash.shell, "posix_sh");
-  assert.equal(tools.powershell.shell, "powershell");
+test("CopilotCli.AStopCancelsTheSessionAndKillsNothing", async () => {
+  await withPlugin({ edit: proveServer }, async (rig) => {
+    const { call, process } = await calledAs(rig);
+    await awaitWritten(rig, process, "session/new", 1);
+    const before = process.lines().length;
+    rig.engine.stop_turn(await call.asked).catch(() => {});
+    await rig.settle();
+    assert.equal(process.killed(), false, "a stop kills the process every other agent runs on");
+    assert.equal(withMethod(process.lines(), "session/cancel").length, 0, "a stop wrote to a session the CLI has not named");
+    assert.equal(process.lines().length, before);
+    answerRequest(process, withMethod(process.lines(), "session/new")[0], { sessionId: "SESSION-1" });
+    await rig.settle();
+    assert.equal(withMethod(process.lines(), "session/prompt").length, 0, "a call stopped before its session was named was prompted");
+  });
+  await withPlugin({ edit: proveServer }, async (rig) => {
+    const { call, process } = await calledAs(rig);
+    await nameSession(rig, process);
+    await awaitWritten(rig, process, "session/prompt", 1);
+    rig.engine.stop_turn(await call.asked).catch(() => {});
+    await awaitWritten(rig, process, "session/cancel", 1);
+    const cancel = withMethod(process.lines(), "session/cancel")[0];
+    assert.equal(cancel.params.sessionId, "SESSION-1");
+    assert.equal(process.killed(), false, "a stop kills the process every other agent runs on");
+  });
 });
-
-// ---- the tool table fills the calls --------------------------------------------------------------------------------------------------------
-
-/** The input at line @p at of hooks_from_docs.ndjson as one case; its arguments (JSON text or an object) are their own names. */
-function docsCall(inputs, at, servedTool, servedArgs, rewriteKey) {
-  const input = inputs[at];
-  assert.ok(input, `hooks_from_docs.ndjson holds no line ${at}`);
-  const args = typeof input.toolArgs === "string" ? JSON.parse(input.toolArgs) : input.toolArgs;
-  assert.equal(typeof args, "object", `hooks_from_docs.ndjson line ${at} holds no arguments`);
-  return { source: "hooks_from_docs.ndjson", tool: input.toolName, args, named: args, servedTool, servedArgs, rewriteKey, spawn: "", refusal: "" };
-}
-
-/** A call of the tool @p tool with the arguments @p args, written from the function that filled the tool's call. */
-const writtenCall = (tool, args, named, servedTool, servedArgs, rewriteKey, refusal = "", spawn = "") =>
-  ({ source: "written from the function", tool, args, named, servedTool, servedArgs, rewriteKey, spawn, refusal });
-
-// Every tool of the table that Beethoven serves or follows fills the call the vendor's own function for that tool filled before the table carried
-// the mapping: the served tool, each served argument, the argument a rewrite replaces, the agent a subagent is started as, and a refusal. No input is
-// recorded (the CLI has no logged-in recording): view, bash, create and edit are the inputs of the fixture written from the hooks reference
-// (hooks_from_docs.ndjson), and every other input is written from the functions, and says so. The whole call is compared, so a member the fill
-// adds or drops fails.
-test("CopilotCli.EveryServedToolFillsTheCallItsFunctionFilled", () =>
-  withPlugin({}, async (rig) => {
-    const docs = fixtureLines("hooks_from_docs.ndjson");
-    assert.ok(docs.length >= 4);
-    const search = { pattern: "heron", path: "src", type: "ts", "-i": true };
-    const listing = { pattern: "**/*.md", dir: "docs" };
-    const cases = [
-      docsCall(docs, 0, "read_file", { path: "notes.txt", from: "3", to: "9" }, "path"),
-      docsCall(docs, 1, "run", { line: "git status", cwd: "" }, "command"),
-      docsCall(docs, 2, "create_file", { path: "new.txt", text: "hello\n" }, "path"),
-      docsCall(docs, 3, "replace_text", { path: "notes.txt", old: "one", new: "two", all: false }, "path"),
-      writtenCall("view", { path: "notes.txt", view_range: [5, -1] }, { path: "notes.txt", view_range: [5, -1] }, "read_file", { path: "notes.txt", from: "5" }, "path"),
-      writtenCall("view", { file_path: "notes.txt", view_range: [0, 4] }, { path: "notes.txt", view_range: [0, 4] }, "read_file", { path: "notes.txt", from: "1", to: "4" }, "path"),
-      writtenCall("powershell", { command: "Get-ChildItem" }, { command: "Get-ChildItem" }, "run", { line: "Get-ChildItem", cwd: "" }, "command"),
-      writtenCall("bash", { command: "npm run dev", mode: "async" }, { command: "npm run dev", mode: "async" }, "run", { line: "npm run dev", cwd: "" }, "command", "serve.no_background"),
-      writtenCall("powershell", { command: "npm run dev", detach: true }, { command: "npm run dev", detach: true }, "run", { line: "npm run dev", cwd: "" }, "command", "serve.no_background"),
-      writtenCall("glob", listing, { pattern: "**/*.md", path: "docs" }, "list_files", { path: "docs", pattern: "**/*.md" }, "path"),
-      writtenCall("grep", search, search, "search", { text: "heron", path: "src", glob: "*.ts", regex: true, ignore_case: true }, "path"),
-      writtenCall("rg", { pattern: "heron", glob: "*.md", type: "ts", multiline: true }, { pattern: "heron", glob: "*.md", type: "ts", multiline: true }, "search",
-        { text: "heron", path: "", glob: "*.md", regex: true }, "path", "serve.no_multiline"),
-      writtenCall("web_fetch", { url: "https://example.com/harbour" }, { url: "https://example.com/harbour" }, "web", { url: "https://example.com/harbour" }, ""),
-      writtenCall("task", { agent_type: "explore", prompt: "Read notes.txt." }, { agent_type: "explore", prompt: "Read notes.txt." }, "", {}, "", "", "explore"),
-    ];
-    // Every entry that serves a tool of Beethoven's or follows a start of a subagent has a case here.
-    const covered = new Set(cases.map((one) => one.tool));
-    for (const [name, entry] of Object.entries(pluginFacts().tools)) {
-      if ((typeof entry.tool === "string" && entry.tool !== "") || entry.form === "spawn") assert.ok(covered.has(name), `no case fills the call of ${name}`);
-    }
-    const inputs = cases.map((one) => ({ sessionId: "SESSION-1", toolName: one.tool, toolArgs: one.args }));
-    const said = await runVendor(rig.engine, `
-const opened = open(start("server").state, "CALL", { served_tools: ["read_file"] });
-const ready = feed(opened.state, [{ tag: "new:CALL", result: { sessionId: "SESSION-1" } }]);
-const inputs = ${JSON.stringify(inputs)};
-globalThis.bvnCase = JSON.stringify(inputs.map((input) => v.cliHook({ state: ready.state, input, facts }).call));
-`);
-    assert.equal(said.length, cases.length);
-    cases.forEach((one, at) => {
-      const expected = { hook: "tool", tool: one.tool, mcp_server: "", served: "", served_tool: one.servedTool, served_args: one.servedArgs,
-        rewrite_key: one.rewriteKey, args: one.named, spawn: one.spawn, call_id: "", caller: "CALL" };
-      if (one.refusal !== "") expected.refusal = one.refusal;
-      assert.deepEqual(said[at], expected, `${one.tool} (${one.source}) filled ${JSON.stringify(said[at])}`);
-    });
-  }));
-
-// A permission request's tool is filled from the same entry of the table as a hook's: an argument the model put under another name the entry lists
-// is served under the entry's own, and the call's own arguments hold it there. (Before the table carried the mapping a request's input was read by
-// its own names only, so the same call was served by the hook and not by the request.)
-test("CopilotCli.APermissionRequestsToolIsFilledAsTheHooksIs", () =>
-  withPlugin({}, async (rig) => {
-    const said = await runVendor(rig.engine, `
-const opened = open(start("server").state, "CALL", { served_tools: ["read_file"] });
-const ready = feed(opened.state, [{ tag: "new:CALL", result: { sessionId: "SESSION-1" } }]);
-const request = { id: 3, method: "session/request_permission", params: { sessionId: "SESSION-1",
-  toolCall: { toolCallId: "TOOL-7", title: "Read a file", rawInput: { file_path: "notes.txt", view_range: [3, 9] },
-              _meta: { "github.com/copilot": { toolName: "view" } } },
-  options: [{ optionId: "OPTION-A", kind: "allow_once" }, { optionId: "OPTION-C", kind: "reject_once" }] } };
-globalThis.bvnCase = JSON.stringify(feed(ready.state, [request]).events);
-`);
-    assert.equal(said.length, 1);
-    assert.equal(said[0].name, "permission");
-    assert.equal(said[0].tool, "view");
-    assert.equal(said[0].call_id, "TOOL-7");
-    assert.equal(said[0].served_tool, "read_file");
-    assert.deepEqual(said[0].served_args, { path: "notes.txt", from: "3", to: "9" }, "an argument under a name the entry lists was not served under the entry's own");
-    assert.equal(said[0].rewrite_key, "path");
-    assert.deepEqual(said[0].args, { path: "notes.txt", view_range: [3, 9] });
-  }));
 
 // The mode in which a CLI runs with Beethoven's MCP server as the source of its tools is named `mcp`: no plugin's facts hold the old name as a
 // block, as the process block's mode, as a word the process carries, or anywhere in the file. The old name is joined from two parts so this case

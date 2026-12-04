@@ -104,7 +104,7 @@
   },
   "process": {
     "mode": "server",
-    "carries": ["server", "conversation"],
+    "carries": ["server", "conversation", "mcp"],
     "sends_route_models": false,
     "per_session": ["model", "effort", "system_prompt", "cwd", "mcp", "served", "max_turns"]
   },
