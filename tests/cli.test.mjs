@@ -615,3 +615,10 @@ test("CopilotCli.AStopCancelsTheSessionAndKillsNothing", async () => {
     assert.equal(process.killed(), false, "a stop kills the process every other agent runs on");
   });
 });
+
+// The tasks of a model the CLI's table names: the plugin has no listing, so its facts declare the task its models do for the successor's candidates.
+test("CopilotCli.ItsFactsDeclareTheTasksOfItsModels", () =>
+  withPlugin({ edit: proveServer }, async () => {
+    assert.deepEqual(pluginFacts().listing_tasks, ["text-generation"]);
+    assert.equal(pluginFacts().listing_complete, undefined, "a plugin with no listing calls no list complete");
+  }));

@@ -14,6 +14,7 @@
   "login_args": ["login"],
   "status_args": [],
   "list_models_args": [],
+  "listing_tasks": ["text-generation"],
   "usage_args": [],
   "plans": [{ "id": "copilot", "name": "GitHub Copilot" }],
   "lapse_words": [],
@@ -128,6 +129,7 @@
     }
   },
   "sources": {
+    "listing_tasks": "Copilot prints no model list; the models its table names are chat and coding models, so a successor candidate from the table does text generation",
     "version_args": "the version command printed 'GitHub Copilot CLI 1.0.114' on the recording machine",
     "recorded_version": "the version the facts below were recorded on; this program has not been updated",
     "update_args": "none: the program is not installed on the recording machine, so its help has not been read and no update command is recorded; it offers no update until one is",
