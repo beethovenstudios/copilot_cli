@@ -11,7 +11,6 @@
                                "%APPDATA%\\npm\\node_modules\\@github\\copilot\\node_modules\\@github\\copilot-win32-arm64"],
                    "posix": ["~/.local/bin", "/usr/local/bin"] },
   "notice": true,
-  "login_args": ["login"],
   "status_args": [],
   "list_models_args": [],
   "listing_tasks": ["text-generation"],

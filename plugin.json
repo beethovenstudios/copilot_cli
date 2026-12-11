@@ -34,5 +34,9 @@
     "console": {},
     "dialog": {},
     "locale": { "prefix": "web_copilot_cli__" }
+  },
+  "targets": {
+    "login": { "act": "console", "program": "copilot", "args": ["login"] },
+    "install": { "act": "install", "windows": { "program": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "winget install --id GitHub.Copilot --exact --source winget --accept-source-agreements --accept-package-agreements"] }, "posix": { "program": "/bin/sh", "args": ["-c", "curl -fsSL https://gh.io/copilot-install | bash"] } }
   }
 }
