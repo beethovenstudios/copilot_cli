@@ -32,6 +32,47 @@ const WINDOWS_INSTALL = ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powers
 /** And on any other platform: the vendor's install script, piped into bash. */
 const POSIX_INSTALL = ["/bin/sh", "-c", "curl -fsSL https://gh.io/copilot-install | bash"];
 
+/** The key of the notice the plugin's section shows: the section is pushed with a status answer, and the notice is its Note `notice`. */
+async function noticeKey(engine) {
+  await engine.ask("account", "status", {});
+  const found = await sectionNode(engine, "notice");
+  return found?.words?.key;
+}
+
+/** The node @p id of the section the plugin last pushed; undefined when it draws none. */
+async function sectionNode(engine, id) {
+  const frame = await engine.section();
+  const walk = (node) => {
+    if (!node || typeof node !== "object") return undefined;
+    if (node.id === id) return node;
+    for (const child of node.children ?? []) {
+      const found = walk(child);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  return walk(frame?.tree ?? frame);
+}
+
+/** Presses Install in the plugin's section and says yes to the question; answers the question once the installer runs. */
+async function pressInstall(rig) {
+  await rig.engine.ask("account", "status", {});
+  await rig.engine.press("install", "install");
+  const [asked] = await rig.engine.awaitConsents(1);
+  rig.engine.answerConsent(asked.id, "yes");
+  await rig.awaitInstalls(1);
+  return asked;
+}
+
+/** The installer's program as a file of the load, so the engine finds what the target names. */
+const installerFile = (platform) => ({ [installCommand(platform)[0]]: "" });
+
+/** The command of the install target the manifest registers for @p platform ("windows" or "posix"). */
+const installCommand = (platform) => {
+  const target = manifest().targets.install[platform];
+  return [target.program, ...target.args];
+};
+
 // ---- the plugin on the library -----------------------------------------------------------------------------------------------------------
 
 // The product plugin's folder loads on the library: it requires cli_host, its manifest grants what the library calls (a console for the login
@@ -53,7 +94,7 @@ test("CopilotCli.TheProductPluginStartsOnTheLibraryAndProvidesEverySlot", () =>
     assert.equal(vendor.started.id, "copilot_cli", "the library or copilot_cli did not load");
     assert.deepEqual(vendor.started.libraries, ["cli_host"]);
     assert.ok(Array.isArray((await engine.routes(5000)).body.routes), "copilot_cli provides no route source");
-    assert.equal(typeof (await engine.ask("account", "status", {})).body.login, "boolean", "copilot_cli provides no account");
+    assert.equal((await engine.ask("account", "status", {})).body.display_name, NAME_KEY, "copilot_cli provides no account");
   }));
 
 // No mode is proven before a logged-in run is recorded: the facts as committed mark both modes unproven, and with the program found the plugin
@@ -73,21 +114,22 @@ test("CopilotCli.ItBringsNoRouteUntilARecordingProvesAMode", () =>
 test("CopilotCli.ItsAccountOffersLoginAndInstallAndNoRefresh", () =>
   withPlugin({}, async (rig) => {
     const status = (await rig.engine.ask("account", "status", {})).body;
-    assert.equal(status.login, true, "the account offers no login");
-    assert.equal(status.install, true, "the account offers no install");
+    // The login and the install are the targets the manifest registers, and the section draws a button for each.
+    assert.ok(manifest().targets.login, "the account offers no login");
+    assert.ok(manifest().targets.install, "the account offers no install");
     assert.equal(status.refresh, false, "the account offers a refresh, which the CLI has no model-list command for");
     assert.equal(status.display_name, NAME_KEY);
-    assert.equal(status.notice[0].key, NOTICE_KEY);
+    assert.equal(await noticeKey(rig.engine), NOTICE_KEY);
     assert.equal(pluginFacts().notice, true);
     assert.equal(packWords(NAME_KEY).find(([lang]) => lang === "en")[1], "GitHub Copilot");
     for (const [lang, text] of packWords(NOTICE_KEY)) assert.ok(typeof text === "string" && text.includes("COPILOT_HOME"), `${lang} pack holds no notice`);
-    assert.deepEqual(pluginFacts().login_args, ["login"]);
+    assert.deepEqual(manifest().targets.login.args, ["login"]);
 
     // The version line and the update command of this vendor: what its facts say and what its manifest grants. The vendor names no update
     // command and no check of its own (none is on record), so the account offers no update anywhere, and the automatic update is on exactly
     // where a recording allows it: never.
     const facts = pluginFacts();
-    assert.equal(status.update, false, "the account offers an update the vendor has no command for");
+    assert.ok(!manifest().targets.update, "the account offers an update the vendor has no command for");
     assert.deepEqual(facts.version_args, ["--version"]);
     assert.equal(facts.recorded_version, "1.0.114");
     assert.equal(status.recorded_version, "1.0.114");
@@ -104,33 +146,27 @@ test("CopilotCli.ItsAccountOffersLoginAndInstallAndNoRefresh", () =>
     assert.ok("installer" in manifest().capabilities, "not granted the installer");
   }));
 
-// The install question the panel shows is the vendor's own installer for the platform the host runs on, word for word.
-for (const [host, expected] of [["windows", WINDOWS_INSTALL], ["linux", POSIX_INSTALL]]) {
-  test(`CopilotCli.TheInstallQuestionIsTheVendorsNativeInstallerForThisPlatform/${host}`, () =>
-    withPlugin({ host }, async (rig) => {
-      const { argv } = (await rig.engine.ask("account", "install_argv", {})).body;
-      assert.ok(typeof (await rig.engine.mintInstall(argv)) === "string", "the question minted no install id");
-      assert.deepEqual(argv, expected);
-    }));
-}
+// The install the section offers is the vendor's own installer for the platform: the command the manifest registers, word for word.
+test("CopilotCli.TheInstallQuestionIsTheVendorsNativeInstallerForThisPlatform/windows", () =>
+  withPlugin({ host: "windows" }, async (rig) => {
+    // The run holds no file at a Windows path, so the installer is not run here; the question shows the registered command as it is.
+    assert.deepEqual(installCommand("windows"), WINDOWS_INSTALL);
+    await rig.engine.ask("account", "status", {});
+    assert.ok(await sectionNode(rig.engine, "install"), "no install button is drawn");
+  }));
 
-// The user's yes runs exactly the command the question showed, through the installer, and the install ends installed when the installer exits 0.
-// The plugin has no install step of its own: nothing else runs.
-test("CopilotCli.TheInstallRunsTheCommandTheUserWasShown", () =>
-  withPlugin({}, async (rig) => {
-    const { argv } = (await rig.engine.ask("account", "install_argv", {})).body;
-    assert.ok(Array.isArray(argv) && argv.length > 0, "the plugin gave no install command");
-    const installId = await rig.engine.mintInstall(argv);
-    assert.ok(installId, "no install id was minted for the question");
-    const asked = rig.engine.ask("account", "install", { install_id: installId });
-    await rig.awaitInstalls(1);
-    assert.equal(rig.installs.length, 1);
+// The user's yes runs exactly the command the question showed, through the installer. The plugin has no install step of its own:
+// nothing else runs.
+test("CopilotCli.TheInstallQuestionIsTheVendorsNativeInstallerForThisPlatform/linux", () =>
+  withPlugin({ host: "linux", files: installerFile("posix") }, async (rig) => {
+    assert.deepEqual(installCommand("posix"), POSIX_INSTALL);
+    const asked = await pressInstall(rig);
+    assert.ok(String(asked.target_text).includes(POSIX_INSTALL.at(-1)), `the question does not show the command: ${JSON.stringify(asked)}`);
     assert.equal(rig.installs[0].plugin, "copilot_cli");
-    assert.deepEqual(rig.installs[0].argv, argv, "the installer ran another command than the one the user was shown");
+    assert.deepEqual(rig.installs[0].argv, POSIX_INSTALL, "the installer ran another command than the one the user was shown");
     rig.installs[0].finish(0);
-    const outcome = (await asked).body;
-    assert.equal(outcome.code, "installed", outcome.detail);
     await rig.settle();
+    assert.equal(rig.installs.length, 1);
     assert.equal(rig.engine.spawned(), 0, "the install left a step of its own running after the installer");
   }));
 
@@ -157,15 +193,11 @@ test("CopilotCli.TheProgramIsLookedForInItsSearchFoldersNativeFirst", () =>
 // plugin looks, a routes ask finds it and brings the routes of its table. (The run mode fixes where the program is when the plugin loads, so the
 // found program is a second load, on the same facts, after the install of the first has ended.)
 test("CopilotCli.OnceInstalledTheProgramIsFoundAndItsRoutesCome", async () => {
-  await withPlugin({ edit: proveServer, programs: {} }, async (rig) => {
+  await withPlugin({ edit: proveServer, programs: {}, host: "linux", files: installerFile("posix") }, async (rig) => {
     assert.deepEqual(await rig.routes(), [], "the plugin brought routes for a program that is not installed");
-    const { argv } = (await rig.engine.ask("account", "install_argv", {})).body;
-    const installId = await rig.engine.mintInstall(argv);
-    assert.ok(installId);
-    const asked = rig.engine.ask("account", "install", { install_id: installId });
-    await rig.awaitInstalls(1);
+    await pressInstall(rig);
     rig.installs[0].finish(0);
-    assert.equal((await asked).body.code, "installed");
+    await rig.settle();
   });
   await withPlugin({ edit: proveServer, searchFolders: true }, async (rig) => {
     const routes = await rig.routes();
