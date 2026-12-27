@@ -31,7 +31,7 @@
     { "id": "gpt-5.3-codex", "on": true, "plans": ["copilot"] },
     { "id": "gemini-3.8-flash", "name": "gemini-3.8-flash", "on": true, "plans": ["copilot"] }
   ],
-  "effort": { "word": "reasoning effort", "values": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+  "effort": { "words": { "low": "low", "medium": "medium", "high": "high", "extra high": "xhigh" }, "word": "reasoning effort", "values": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
               "note": "Which levels a model takes depends on the model; a session is given an effort only when its model offers that level." },
   "env": {
     "unset": ["COPILOT_ALLOW_ALL", "COPILOT_ASSISTED_APPROVAL", "COPILOT_MODEL", "COPILOT_AUTO_TIER", "COPILOT_OFFLINE",
